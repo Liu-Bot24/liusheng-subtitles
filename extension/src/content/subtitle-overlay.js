@@ -768,14 +768,13 @@
     }
     const incomingOrigin = normalizeSubtitleAttachmentOrigin(metadata?.origin, preloadGeneration);
     const incomingJobId = String(metadata?.jobId || "");
-    const cueContentKey = subtitleCueContentKey(cues);
     const currentController = activeVttController;
     if (
-      currentController?.cueContentKey === cueContentKey &&
       incomingJobId &&
-      currentController.jobId === incomingJobId &&
+      currentController?.jobId === incomingJobId &&
       subtitleAttachmentIsJobOwned(incomingOrigin) &&
-      subtitleAttachmentIsJobOwned(currentController.origin)
+      subtitleAttachmentIsJobOwned(currentController.origin) &&
+      sameSubtitleCues(currentController.cues, cues)
     ) {
       updateVttControllerMetadata(currentController, label, signature, preloadGeneration, metadata);
       currentController.updateCaption?.();
@@ -790,7 +789,7 @@
     const events = ["timeupdate", "seeked", "seeking", "play", "pause", "loadedmetadata", "durationchange", "ratechange", "resize"];
     const controller = {
       cues,
-      cueContentKey,
+      findCue: createCueLookup(cues),
       events,
       media: null,
       preferredMedia: mediaHandoff.preferredMedia,
@@ -825,19 +824,19 @@
         return;
       }
       if (syncNativeFullscreenSubtitles(controller, media)) {
-        controller.lastCue = findCueAt(controller.cues, media.currentTime) || null;
+        controller.lastCue = controller.findCue(media.currentTime);
         clearCaption({ force: true });
         return;
       }
       disableNativeSubtitleTrack(controller);
       const hasPendingSeekCue = controller.pendingSeekCue && performance.now() < controller.pendingSeekUntil;
-      const cue = findCueAt(controller.cues, media.currentTime);
+      const cue = controller.findCue(media.currentTime);
       if (cue) {
         controller.pendingSeekCue = null;
         renderControllerCue(controller, cue);
       } else if (hasPendingSeekCue) {
         renderControllerCue(controller, controller.pendingSeekCue);
-      } else if (media.seeking && controller.lastCue && findCueAt([controller.lastCue], media.currentTime)) {
+      } else if (media.seeking && controller.lastCue && cueContainsTime(controller.lastCue, media.currentTime, true)) {
         renderControllerCue(controller, controller.lastCue);
       } else {
         controller.lastCue = null;
@@ -980,8 +979,9 @@
     }
   }
 
-  function subtitleCueContentKey(cues = []) {
-    return cues.map(cue => `${Number(cue.start)}\u0000${Number(cue.end)}\u0000${String(cue.text || "")}`).join("\u0001");
+  function sameSubtitleCues(left, right) {
+    return left.length === right.length && left.every((cue, index) =>
+      cue.start === right[index].start && cue.end === right[index].end && cue.text === right[index].text);
   }
 
   function updateVttControllerMetadata(controller, label, signature, preloadGeneration, metadata = {}) {
@@ -994,26 +994,39 @@
     controller.mediaRebindAuthorized = metadata.allowMediaRebind === true;
   }
 
-  function findCueAt(cues, time) {
-    const current = Number(time);
-    if (!Number.isFinite(current)) {
-      return null;
-    }
-    let bestCue = null;
-    cues.forEach((item, index) => {
-      const start = Number(item.start);
-      const end = Number(item.end);
-      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
-        return;
+  function cueContainsTime(cue, time, isLast) {
+    return cue.end > cue.start && cue.start <= time && (time < cue.end || (isLast && time === cue.end));
+  }
+
+  function createCueLookup(cues) {
+    // parseVtt supplies finite numeric times in file order. A nested interval can outlive a later cue.
+    const ordered = cues.every((cue, index) => index === 0 ||
+      (cue.start >= cues[index - 1].start && cue.end >= cues[index - 1].end));
+    return time => {
+      const current = Number(time);
+      if (ordered) {
+        let low = 0;
+        let high = cues.length;
+        while (low < high) {
+          const mid = Math.floor((low + high) / 2);
+          if (cues[mid].start <= current) {
+            low = mid + 1;
+          } else {
+            high = mid;
+          }
+        }
+        const cue = cues[low - 1];
+        return cue && cueContainsTime(cue, current, low === cues.length) ? cue : null;
       }
-      if (!(current >= start && (current < end || (index === cues.length - 1 && current <= end)))) {
-        return;
+      let best = null;
+      for (let index = 0; index < cues.length; index += 1) {
+        const cue = cues[index];
+        if (cueContainsTime(cue, current, index === cues.length - 1) && (!best || cue.start >= best.start)) {
+          best = cue;
+        }
       }
-      if (!bestCue || start >= Number(bestCue.start)) {
-        bestCue = item;
-      }
-    });
-    return bestCue;
+      return best;
+    };
   }
 
   function renderControllerCue(controller, cue) {
@@ -1384,7 +1397,7 @@
     if (!media || !Number.isFinite(target)) {
       return false;
     }
-    const targetCue = activeVttController ? findCueAt(activeVttController.cues, target) : null;
+    const targetCue = activeVttController?.findCue(target);
     if (activeVttController && targetCue) {
       activeVttController.pendingSeekCue = targetCue;
       activeVttController.pendingSeekUntil = performance.now() + 3000;
