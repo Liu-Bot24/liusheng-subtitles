@@ -1272,3 +1272,27 @@ test("runtime monitoring aborts an in-flight request when the durable job is can
   assert.equal(calls, 1);
   assert.equal((await store.getOperation("job-a", "run-a", envelope.operation.operationId)).state, "submitted");
 });
+
+test("replaying one semantic request across restarts never sends or alters a completed response", async () => {
+  for (const status of [200, 401, 500]) {
+    for (let restarts = 0; restarts < 8; restarts++) {
+      let calls = 0;
+      const body = JSON.stringify({ result: "字幕🎬".repeat(1 + restarts), status });
+      const fetchImpl = async () => { calls++; return new Response(body, { status }); };
+      const { store, responseCache, runtime } = await createHarness(fetchImpl);
+      let current = runtime;
+      const client = FuguangPaidRequestClient.create({ dispatch: envelope => current.handleRequest(envelope) });
+      // Drop the first message result after the provider response reached durable storage.
+      await current.handleRequest(await FuguangPaidRequestClient.createEnvelope(requestInput()));
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (restarts & (1 << attempt)) {
+          current = FuguangPaidRequestRuntime.create({ jobStore: store, responseCache, fetchImpl });
+        }
+        const replay = await client.request(requestInput());
+        assert.equal(replay.status, status);
+        assert.equal(await replay.text(), body);
+      }
+      assert.equal(calls, 1);
+    }
+  }
+});

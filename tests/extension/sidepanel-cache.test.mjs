@@ -1723,8 +1723,8 @@ assert.equal(asrProfileTemplateState.customFunAsr.vadDisabled, false);
 assert.equal(asrProfileTemplateState.freshAsrName, "新档案");
 assert.equal(asrProfileTemplateState.freshLlmName, "新档案");
 
-const profileOptionRenameState = await vm.runInContext(`
-  (async () => {
+const renameProfiles = vm.runInContext(`
+  (async (asrName, llmName) => {
     asrProfiles = normalizeStoredProfiles("asr", []);
     llmProfiles = normalizeStoredProfiles("llm", []);
     const asrProfile = createEmptyProfile("asr");
@@ -1737,8 +1737,8 @@ const profileOptionRenameState = await vm.runInContext(`
     currentLlmProfileId = elements.llmProfileId.value;
     renderSelectedProfile("asr");
     renderSelectedProfile("llm");
-    elements.asrProfileName.value = "发";
-    elements.llmProfileName.value = "翻译档案";
+    elements.asrProfileName.value = asrName;
+    elements.llmProfileName.value = llmName;
     await saveSettings();
     return {
       asrOptionText: elements.asrProfileId.children.find(option => option.value === asrProfile.id)?.textContent,
@@ -1746,13 +1746,18 @@ const profileOptionRenameState = await vm.runInContext(`
       selectedAsrId: elements.asrProfileId.value,
       selectedLlmId: elements.llmProfileId.value
     };
-  })()
+  })
 `, context);
 
-assert.equal(profileOptionRenameState.asrOptionText, "发");
-assert.equal(profileOptionRenameState.llmOptionText, "翻译档案");
-assert.equal(profileOptionRenameState.selectedAsrId.startsWith("asr_profile_"), true);
-assert.equal(profileOptionRenameState.selectedLlmId.startsWith("llm_profile_"), true);
+for (const asrName of ["发", "ASR 2", "発音🎬"]) {
+  for (const llmName of ["翻译档案", "English", "Tradução 🎵"]) {
+    const state = await renameProfiles(asrName, llmName);
+    assert.equal(state.asrOptionText, asrName);
+    assert.equal(state.llmOptionText, llmName);
+    assert.ok(state.selectedAsrId.startsWith("asr_profile_"));
+    assert.ok(state.selectedLlmId.startsWith("llm_profile_"));
+  }
+}
 
 const webFfmpegPerformanceSettingsState = await vm.runInContext(`
   (async () => {
@@ -6979,6 +6984,20 @@ const editedSubtitlesSurviveReopenState = await vm.runInContext(`
       const signedAfterFallback = subtitleCues[0]?.text;
       await renderSubtitles("job-edit-reopen", signedJob);
       const signedAfterRefresh = subtitleCues[0]?.text;
+      const retrySequences = [];
+      for (const mode of ["source", "translated", "bilingual"]) {
+        subtitleDisplayMode = mode;
+        for (let failures = 0; failures <= 3; failures++) {
+          reopenPanel();
+          vttOnlyLoads = failures;
+          const sequence = [];
+          for (let attempt = 0; attempt <= failures + 1; attempt++) {
+            await renderSubtitles("job-edit-reopen", signedJob);
+            sequence.push(subtitleCues[0]?.text);
+          }
+          retrySequences.push(sequence);
+        }
+      }
       subtitleDisplayMode = previousDisplayMode;
 
       FuguangSubtitleFormat.parseSubtitleImportText = () => ({
@@ -7012,6 +7031,7 @@ const editedSubtitlesSurviveReopenState = await vm.runInContext(`
         afterVttFallback,
         signedAfterFallback,
         signedAfterRefresh,
+        retrySequences,
         importMarker,
         afterImportReopen,
         afterRetranslation
@@ -7036,6 +7056,8 @@ assert.deepEqual(JSON.parse(JSON.stringify(editedSubtitlesSurviveReopenState)), 
   afterVttFallback: "用户改过的译文",
   signedAfterFallback: "任务原译文",
   signedAfterRefresh: "用户改过的译文",
+  retrySequences: Array.from({ length: 12 }, (_, i) =>
+    [...Array(i % 4).fill("任务原译文"), "用户改过的译文", "用户改过的译文"]),
   importMarker: null,
   afterImportReopen: "任务原译文",
   afterRetranslation: "重新翻译后的译文"
@@ -7107,5 +7129,96 @@ assert.deepEqual(JSON.parse(JSON.stringify(editedSubtitlesSurviveReopenState)), 
     }
   } finally {
     context.crypto = oldCrypto;
+  }
+}
+
+{
+  const check = vm.runInContext(`(mask) => {
+    activeTab = { id: 7, url: "https://example.test/a" };
+    const key = activeTabKey(activeTab);
+    const request = ++subtitleLoadRequestId;
+    currentJobId = mask & 1 ? "different" : "job";
+    if (mask & 2) activeTab = { ...activeTab, url: "https://example.test/b" };
+    if (mask & 4) invalidatePendingSubtitleLoads();
+    activeTabLatestNavigation = mask & 8 ? { tabId: 7, url: "https://example.test/c" } : null;
+    return shouldApplySubtitleRenderLoad(request, key, "job");
+  }`, context);
+  for (let mask = 0; mask < 16; mask++) assert.equal(check(mask), mask === 0);
+}
+
+{
+  const save = vm.runInContext(`async (localFails, syncFails) => {
+    const localSet = chrome.storage.local.set;
+    const syncSet = chrome.storage.sync.set;
+    const writes = [];
+    chrome.storage.local.set = async () => { writes.push("local"); if (localFails) throw Error("local unavailable"); };
+    chrome.storage.sync.set = async () => { writes.push("sync"); if (syncFails) throw Error("sync unavailable"); };
+    try {
+      await saveSettings();
+      return { writes, message: elements.message.textContent };
+    } finally {
+      chrome.storage.local.set = localSet;
+      chrome.storage.sync.set = syncSet;
+    }
+  }`, context);
+  for (const localFails of [false, true]) {
+    for (const syncFails of [false, true]) {
+      const state = await save(localFails, syncFails);
+      assert.deepEqual(Array.from(state.writes), localFails ? ["local"] : ["local", "sync"]);
+      if (localFails) assert.match(state.message, /设置没有保存成功/);
+      else if (syncFails) assert.match(state.message, /模型配置已保存.*字幕显示设置没有保存成功/);
+      else assert.doesNotMatch(state.message, /没有保存成功/);
+    }
+  }
+}
+
+{
+  const marker = vm.runInContext(`mask => {
+    activeTab = { id: 1, url: "https://example.test/task" };
+    const base = { source: [], translated: [] };
+    jobTranscriptBase = { jobId: mask & 1 ? "other" : "job", signature: "signature", transcript: base };
+    currentTranscript = mask & 2 ? { ...base } : base;
+    manualSubtitleOverride = { jobId: mask & 4 ? "other" : "job", tabKey: mask & 8 ? "old" : activeTabKey(activeTab) };
+    return currentUserEditsMarker("job");
+  }`, context);
+  for (let mask = 0; mask < 16; mask++) assert.equal(Boolean(marker(mask)), mask === 0);
+
+  const messages = vm.runInContext(`actions => {
+    setTaskMessage("");
+    setSettingsMessage("");
+    for (const [scope, text] of actions) {
+      if (scope === "task") setTaskMessage(text);
+      else setSettingsMessage(text);
+    }
+    return [elements.taskMessage.textContent, elements.message.textContent, elements.taskMessage.hidden];
+  }`, context);
+  for (let order = 0; order < 8; order++) {
+    const actions = ["first", "second", ""].map((v, i) => [order & (1 << i) ? "settings" : "task", v]);
+    const last = key => actions.filter(([scope]) => scope === key).at(-1)?.[1] || "";
+    assert.deepEqual(Array.from(messages(actions)), [last("task"), last("settings"), !last("task")]);
+  }
+
+  const profile = vm.runInContext(`(id, overrides) => {
+    const defaults = normalizeStoredProfiles("asr", []).find(p => p.id === id);
+    asrProfiles = normalizeStoredProfiles("asr", [{ id, ...overrides }]);
+    renderProfileOptions(elements.asrProfileId, asrProfiles, id);
+    currentAsrProfileId = id;
+    renderSelectedProfile("asr");
+    return [elements.asrProfileName.value === defaults.name, elements.asrBaseUrl.value === defaults.baseUrl,
+      elements.asrModel.value === defaults.model, elements.asrProfileName.disabled, elements.asrModel.disabled,
+      elements.asrBaseUrl.disabled, elements.asrApiKey.disabled, elements.asrVadFilterField.hidden];
+  }`, context);
+  for (const id of ["openai_whisper", "groq_whisper", "xai_grok", "dashscope_funasr"]) {
+    for (const overrides of [{}, { name: "stale", baseUrl: "https://old.example.test", model: "stale", vadFilter: "on" }]) {
+      assert.deepEqual(Array.from(profile(id, overrides)), [true, true, true, true, true, true, false, true]);
+    }
+  }
+
+  for (const p of [1, 2, 7, 99]) {
+    const base = "https://www.bilibili.com/video/BV1fixture?p=" + p;
+    for (const suffix of ["&utm_source=share", "&vd_source=example#t=2", "&sign=value&from=share"]) {
+      assert.equal(context.normalizeCacheUrl(base + suffix), context.normalizeCacheUrl(base));
+      assert.notEqual(context.normalizeCacheUrl(base + suffix), context.normalizeCacheUrl(base + "0"));
+    }
   }
 }

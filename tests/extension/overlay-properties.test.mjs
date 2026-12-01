@@ -51,3 +51,27 @@ test("job refresh compares the parsed cue sequence even when text contains separ
     assert.equal(harness.overlayText(), joined[0].text);
   }
 });
+
+test("older automatic messages cannot undo a newer attach or detach across reordered delivery", async () => {
+  for (let actions = 0; actions < 8; actions++) {
+    for (const order of [[1, 2, 3], [1, 3, 2], [2, 1, 3], [2, 3, 1], [3, 1, 2], [3, 2, 1]]) {
+      const harness = createHarness();
+      await harness.ready();
+      harness.videos[0].currentTime = 0.5;
+      let highest = 0;
+      let shown = "";
+      for (const generation of order) {
+        const attach = Boolean(actions & (1 << (generation - 1)));
+        const text = "generation " + generation;
+        const reply = await harness.send({ type: attach ? "FUGUANG_ATTACH_VTT" : "FUGUANG_DETACH_PRELOAD_VTT",
+          preloadGeneration: generation, automaticOnly: true, vtt: vtt([{ start: 0, end: 1, text }]) });
+        assert.equal(reply.ok, generation >= highest);
+        if (generation >= highest) {
+          highest = generation;
+          shown = attach ? text : "";
+        }
+        assert.equal(harness.overlayText(), shown);
+      }
+    }
+  }
+});

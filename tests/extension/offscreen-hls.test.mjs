@@ -4348,3 +4348,14 @@ ${videoSegment}
   assert.equal(sent[0].chunk.end, 180);
   chrome.runtime.sendMessage = originalSendMessage;
 }
+
+// A local standalone container can use chunked extraction; manifests and MSE fragments keep their own paths.
+for (const root of ["file:///D:/media/", "file:///Volumes/媒体/", "https://cdn.example.test/"]) {
+  for (const ext of ["mp4", "mkv", "flv", "mpd", "m3u8"]) {
+    for (const kind of ["media", "mse-fragments"]) {
+      const sourceUrl = new URL("clip." + ext + "?part=1", root).href;
+      assert.equal(context.shouldUseLocalMediaChunkedExtraction({ sourceUrl, kind, ext }),
+        root.startsWith("file:") && kind === "media" && !["mpd", "m3u8"].includes(ext));
+    }
+  }
+}

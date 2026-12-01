@@ -4374,6 +4374,44 @@ assert.equal(context.browserTranslationProviderConcurrency({ modelConfig: { work
   chrome.webNavigation.getAllFrames = originalGetAllFramesForDetach;
   assert.equal(sessionStore["tabCandidates:1126"]?.pageUrl, "https://example.test/show?id=8",
     "the new page's saved list survives the old list's check");
+  // Each bit selects a live report for a previously stored candidate. Restore twice, through storage.
+  for (let mask = 0; mask < 8; mask++) {
+    const tabId = 12000 + mask;
+    const page = "https://example.test/watch?id=" + mask;
+    const key = "tabCandidates:" + tabId;
+    const urls = Array.from({ length: 3 }, (_, i) => "https://cdn.example.test/" + mask + "/" + i + ".m3u8");
+    tabUrls.set(tabId, page);
+    seedPage(tabId, { url: page, duration: 300 });
+    const report = url => context.addPageMediaCandidate(tabId, { url, source: "fetch-url", kind: "hls", ext: "m3u8" });
+    for (const url of urls) report(url);
+    for (const item of context.getState(tabId).candidates) {
+      item.details = { size: 64, title: "saved", nested: [{ requestHeaders: { marker: "fixture-private" } }] };
+    }
+    await context.writeTabCandidateSnapshot(tabId);
+    assert.ok(!JSON.stringify(sessionStore[key]).includes("fixture-private"));
+    vm.runInContext("tabState.delete(" + tabId + ")", context);
+    tabUrls.set(tabId, page + "&utm_source=test#view");
+    for (const [i, url] of urls.entries()) {
+      if (mask & (1 << i)) report(url);
+    }
+    for (const item of context.getState(tabId).candidates) item.details = { title: "live" };
+    for (let restart = 0; restart < 2; restart++) {
+      await context.restoreTabCandidateSnapshot(chrome.storage.session, key, sessionStore[key], new Map());
+      const state = context.getState(tabId);
+      assert.deepEqual(Array.from(state.candidates, item => item.url).sort(), [...urls].sort());
+      assert.deepEqual(new Set(state.candidateFingerprints), new Set(state.candidates.map(context.candidateFingerprint)));
+      for (const item of state.candidates) {
+        assert.equal(item.details.size, 64);
+        assert.equal(item.details.title, mask & (1 << urls.indexOf(item.url)) ? "live" : "saved");
+      }
+      await context.writeTabCandidateSnapshot(tabId);
+      vm.runInContext("tabState.delete(" + tabId + ")", context);
+    }
+    tabUrls.set(tabId, page + "&episode=another");
+    await context.restoreTabCandidateSnapshot(chrome.storage.session, key, sessionStore[key], new Map());
+    assert.equal(context.getState(tabId).candidates.length, 0);
+    assert.equal(key in sessionStore, false);
+  }
   chrome.tabs.sendMessage = originalHistorySendMessage;
   chrome.storage.session = originalSession;
   chrome.tabs.get = originalTabsGet;
@@ -17745,6 +17783,22 @@ assert.equal(context.shouldRetryBrowserAsrClipRequestError({
     context.scheduleBrowserAudioCacheMaintenance();
     await new Promise(resolve => setTimeout(resolve, 0));
     assert.equal(created.length, 2, "a cleared cleanup alarm must be created again");
+    for (let schedule = 0; schedule < 32; schedule++) {
+      stored = null;
+      const expectedStart = created.length;
+      let missing = true;
+      let creations = 0;
+      for (let i = 0; i < 5; i++) {
+        if (schedule & (1 << i)) {
+          stored = null;
+          missing = true;
+        }
+        await context.ensureBrowserAudioCacheCleanupAlarm();
+        if (missing) creations++;
+        missing = false;
+        assert.equal(created.length - expectedStart, creations);
+      }
+    }
   } finally {
     chrome.alarms.create = originalAlarmCreate;
     chrome.alarms.get = originalAlarmGet;
@@ -17758,6 +17812,7 @@ assert.equal(context.shouldRetryBrowserAsrClipRequestError({
     injections.push({
       tabId: injection.target?.tabId,
       documentIds: injection.target?.documentIds || null,
+      href: injection.args?.[0],
       files: injection.files || null,
       func: Boolean(injection.func)
     });
@@ -17795,6 +17850,24 @@ assert.equal(context.shouldRetryBrowserAsrClipRequestError({
     assert.ok(injections.every(item => item.documentIds?.[0] === "doc-reload"),
       "activation targets only the document that finished loading");
 
+    for (const tabId of [1130, 1131]) {
+      for (const frameId of [0, 2]) {
+        for (const documentId of ["", "document-x"]) {
+          for (const url of ["", "https://example.test/watch?episode=2"]) {
+            injections.length = 0;
+            for (const listener of webNavigationCompletedListeners) listener({ tabId, frameId, documentId, url });
+            await new Promise(resolve => setTimeout(resolve, 0));
+            const allowed = tabId === 1130 && frameId === 0 && Boolean(documentId && url);
+            assert.equal(injections.length, allowed ? 2 : 0);
+            if (allowed) {
+              assert.equal(injections[0].href, url);
+              assert.ok(injections.every(item => item.tabId === tabId && item.documentIds?.[0] === documentId));
+            }
+          }
+        }
+      }
+    }
+
     injections.length = 0;
     unsubscribeDuringInjection = () => {
       incoming[0]({ type: "FUGUANG_SIDEPANEL_SUBSCRIBE", tabId: 999 });
@@ -17808,5 +17881,27 @@ assert.equal(context.shouldRetryBrowserAsrClipRequestError({
       "if the panel stops showing the tab mid-activation, the sniffer is not activated");
   } finally {
     chrome.scripting.executeScript = originalExecuteScript;
+  }
+}
+
+// Alternate tab ids and injected failures; a rejected operation cannot break the next writer's fence.
+for (let tabs = 0; tabs < 8; tabs++) {
+  for (let failures = 0; failures < 8; failures++) {
+    const running = new Set();
+    const finished = [[], []];
+    const work = Array.from({ length: 3 }, (_, i) => {
+      const tab = (tabs >> i) & 1;
+      return context.withTabSnapshotLock(13100 + tab, async () => {
+        assert.ok(!running.has(tab), "same-tab operations overlapped");
+        running.add(tab);
+        await Promise.resolve();
+        running.delete(tab);
+        finished[tab].push(i);
+        if (failures & (1 << i)) throw new Error("injected");
+      });
+    });
+    const results = await Promise.allSettled(work);
+    for (let i = 0; i < 3; i++) assert.equal(results[i].status, failures & (1 << i) ? "rejected" : "fulfilled");
+    for (const tab of [0, 1]) assert.deepEqual(finished[tab], [0, 1, 2].filter(i => ((tabs >> i) & 1) === tab));
   }
 }

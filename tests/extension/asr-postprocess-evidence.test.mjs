@@ -11,10 +11,10 @@ function normalizeOne(segment) {
   return postprocess.normalizeAsrSegments({ segments: [segment] }, 0, 30, { providerType: "openai" });
 }
 
-function distributedRun(phrase, quality) {
+function distributedRun(phrase, quality, count = 8, spacing = 45) {
   const segments = [];
-  for (let index = 0; index < 8; index += 1) {
-    const start = index * 45;
+  for (let index = 0; index < count; index += 1) {
+    const start = index * spacing;
     segments.push({ start, end: start + 1.5, text: phrase, ...(quality ? { asrQuality: quality } : {}) });
     segments.push({ start: start + 10, end: start + 11.5, text: `different line ${index}`, ...(quality ? { asrQuality: quality } : {}) });
   }
@@ -61,4 +61,37 @@ test("the no-speech check reads the quality numbers normalized segments actually
     postprocess.filterAsrSegmentsByHallucinationGuard(normalized, CHUNK, { disableCustomRunFilters: true }).length,
     0
   );
+});
+
+test("credit-line repeats need both the distributed count and span; missing quality remains missing", () => {
+  const phrase = "Thank you for watching";
+  for (const n of [1, 7, 8, 9]) {
+    for (const spacing of [12, 40, 45, 60]) {
+      for (const q of [undefined, { noSpeechProbability: 0, avgLogProbability: 0 }]) {
+        const output = postprocess.filterAsrDistributedRepeatedRuns(distributedRun(phrase, q, n, spacing));
+        const meetsBoth = n >= 8 && (n - 1) * spacing + 1.5 >= 300;
+        assert.equal(output.filter(s => s.text === phrase).length, meetsBoth ? 0 : n);
+        assert.equal(output.filter(s => s.text.startsWith("different line")).length, n);
+      }
+    }
+  }
+  const segment = { start: 1, end: 2, text: "normal spoken sentence" };
+  for (const noSpeech of [undefined, null, ""]) {
+    for (const logProb of [undefined, null, ""]) {
+      assert.deepEqual(normalizeOne({ ...segment, no_speech_prob: noSpeech, avg_logprob: logProb }),
+        normalizeOne(segment));
+    }
+  }
+});
+
+test("isolated ordinary utterances survive even when their wording overlaps familiar subtitle credits", () => {
+  for (const phrase of ["字幕由Amara.org社区提供", "中文字幕志愿者 李宗盛", "请不吝点赞 订阅 转发 打赏支持明镜与点点栏目"]) {
+    for (const prefix of ["", "演讲者举例说，"]) {
+      for (const start of [2, 12, 25]) {
+        const text = prefix + phrase;
+        const out = normalizeOne({ start, end: start + 2, text, no_speech_prob: 0.2, avg_logprob: -0.3 });
+        assert.deepEqual(out.map(s => s.text), [text]);
+      }
+    }
+  }
 });
