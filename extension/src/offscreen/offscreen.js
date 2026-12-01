@@ -2099,15 +2099,6 @@ function looksLikeTextErrorBody(buffer) {
   return false;
 }
 
-async function fetchLikelyAudioCompanionPlaylist(sourceUrl, fetchOptions, hlsUrlHelpers = null) {
-  const helpers = hlsUrlHelpers || await loadHlsUrlHelpers();
-  const results = await Promise.all(
-    helpers.buildLikelyAudioCompanionPlaylistUrls(sourceUrl)
-      .map(url => fetchLikelyAudioCompanionPlaylistCandidate(url, fetchOptions))
-  );
-  return results.find(Boolean) || null;
-}
-
 async function fetchLikelyAudioCompanionPlaylistCandidate(url, fetchOptions) {
   const text = await fetchText(url, fetchOptions).catch(() => "");
   if (!text) {

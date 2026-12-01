@@ -712,26 +712,6 @@ export const FuguangPaidRequestRuntime = (() => {
     return { jobId, runToken, expectedUpdatedAt, cutoff };
   }
 
-  async function validateExpiredCleanupTarget(jobStore, expected) {
-    const job = await jobStore.getJob(expected.jobId);
-    if (!job) return { ok: false, reason: "missing-job" };
-    if (String(job.runToken || "") !== expected.runToken) {
-      return { ok: false, reason: "stale-run" };
-    }
-    const updatedAt = Number(job.updatedAt || job.createdAt || 0);
-    if (updatedAt !== expected.expectedUpdatedAt) {
-      return { ok: false, reason: "changed-job" };
-    }
-    const status = String(job.status || "");
-    if (!FuguangJobContract.isTerminalStatus(status) && status !== "interrupted") {
-      return { ok: false, reason: "active-job" };
-    }
-    if (updatedAt >= expected.cutoff) {
-      return { ok: false, reason: "recent-job" };
-    }
-    return { ok: true, job };
-  }
-
   function assertJsonSafeExecuteEnvelope(envelope) {
     assertJsonSafeValue(envelope, "execute envelope");
     if (!envelope?.request || typeof envelope.request.url !== "string" ||

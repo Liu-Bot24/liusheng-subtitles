@@ -1591,147 +1591,6 @@ function browserFunAsrHasOpenWork(record) {
     || statuses.some(status => !["completed", "failed"].includes(String(status?.stage || "")));
 }
 
-async function processBrowserFunAsrChunk(record, chunk, options = {}) {
-  const runToken = record?.runToken;
-  const operation = options.operation || null;
-  const signal = options.signal || record.abortController?.signal;
-  if (isBrowserRunInactive(record, runToken, operation)) {
-    return;
-  }
-  const index = Number.isInteger(Number(chunk.index)) ? Number(chunk.index) : 0;
-  const chunksTotal = browserFunAsrExpectedChunkCount(record);
-  const labelSpeakers = typeof options.labelSpeakers === "boolean"
-    ? options.labelSpeakers
-    : browserFunAsrShouldLabelSpeakers(record);
-  const current = record.job.translation.chunkStatuses[index] || createChunkStatus(index, "queued");
-  const attempt = Math.max(1, Number(current.attempts || 0) + 1);
-  updateChunkStatus(record, index, {
-    stage: "asr",
-    status: "识别",
-    attempts: attempt,
-    error: "",
-    message: `Fun-ASR 长文件识别 ${index + 1}/${chunksTotal}`
-  });
-  try {
-    const fileBuffer = await getBrowserAudioChunkBuffer(chunk.file);
-    if (!await isBrowserExecutionOperationActive(record, runToken, operation)) {
-      return;
-    }
-    updateChunkStatus(record, index, {
-      stage: "asr_inflight",
-      status: "识别",
-      attempts: attempt,
-      error: "",
-      message: `Fun-ASR 请求已提交前检查点 · ${index + 1}/${chunksTotal}`
-    });
-    await checkpointBrowserPaidRequest(options, "onAsrStartCheckpoint", "识别请求状态持久化失败。");
-    const payload = await transcribeDashScopeFunAsrFile(
-      {
-        name: chunk.file?.name || `funasr-${index + 1}.mp3`,
-        mime: chunk.file?.mime || "audio/mpeg",
-        buffer: fileBuffer
-      },
-      record.modelConfig.asr,
-      {
-        chunksTotal,
-        duration: pickFinite(record.job.extract.duration, record.metadata?.duration),
-        labelSpeakers,
-        signal,
-        onProgress(progress) {
-          if (isBrowserRunInactive(record, runToken, operation)) {
-            return;
-          }
-          updateChunkStatus(record, index, {
-            stage: "asr",
-            status: "识别",
-            attempts: attempt,
-            message: `Fun-ASR ${progress.status || "处理中"} · ${index + 1}/${chunksTotal}`
-          });
-        }
-      }
-    );
-    if (!await isBrowserExecutionOperationActive(record, runToken, operation)) {
-      return;
-    }
-    const sourceSegments = normalizeBrowserSourceSegmentsForTranslation(
-      normalizeDashScopeFunAsrResult(payload, chunk, {
-        labelSpeakers,
-        chunkLabelIndex: index
-      }),
-      index
-    );
-    markBrowserAudioChunkAsrResult(chunk, sourceSegments, null);
-    record.sourceSegmentsByChunk.set(index, sourceSegments);
-    if (!sourceSegments.length) {
-      record.translatedSegmentsByChunk.set(index, []);
-      updateChunkStatus(record, index, {
-        stage: "completed",
-        status: "完成",
-        attempts: attempt,
-        asrRequired: false,
-        sourceCount: 0,
-        translatedCount: 0,
-        message: "Fun-ASR 未返回可显示语音"
-      });
-      publishBrowserSubtitle(record);
-      await checkpointBrowserAsrResult(options);
-      return;
-    }
-    updateChunkStatus(record, index, {
-      stage: "asr_done",
-      status: "待翻译",
-      attempts: attempt,
-      asrRequired: false,
-      sourceCount: sourceSegments.length,
-      error: "",
-      message: `Fun-ASR 原文 ${sourceSegments.length}`
-    });
-    publishBrowserSubtitle(record);
-    await checkpointBrowserAsrResult(options);
-    if (options.deferTranslationToOffscreen) {
-      return;
-    }
-    await processBrowserTranslationChunk(record, {
-      index,
-      start: chunk.start,
-      end: chunk.end,
-      duration: chunk.duration
-    }, sourceSegments, options);
-  } catch (error) {
-    if (error?.offscreenCheckpointFailure) {
-      throw error;
-    }
-    if (isBrowserAbortError(error, signal) ||
-        !await isBrowserExecutionOperationActive(record, runToken, operation)) {
-      return;
-    }
-    markBrowserAudioChunkAsrResult(chunk, [], error);
-    updateChunkStatus(record, index, {
-      stage: "failed",
-      status: "失败",
-      attempts: attempt,
-      sourceCount: 0,
-      translatedCount: 0,
-      error: `Fun-ASR 识别失败：${error.message || String(error)}`
-    });
-    publishBrowserSubtitle(record);
-  }
-}
-
-async function checkpointBrowserAsrResult(options = {}) {
-  if (typeof options.onAsrCheckpoint !== "function") {
-    return;
-  }
-  const committed = await options.onAsrCheckpoint();
-  if (committed?.applied !== false) {
-    return;
-  }
-  const error = new Error(committed.error || committed.reason || "识别结果持久化失败。");
-  error.offscreenCheckpointFailure = true;
-  error.commitResult = committed;
-  throw error;
-}
-
 async function checkpointBrowserPaidRequest(options, callbackName, failureMessage) {
   const callback = options?.[callbackName];
   if (typeof callback !== "function") {
@@ -2673,23 +2532,6 @@ function ensureBrowserFunAsrPipelineState(record) {
   }
 }
 
-function startBrowserFunAsrChunkPipeline(record) {
-  ensureBrowserFunAsrPipelineState(record);
-  if (record.browserFunAsrPipelinePromise) {
-    return record.browserFunAsrPipelinePromise;
-  }
-  record.browserFunAsrPipelinePromise = runQueueWorkers(
-    record.browserFunAsrQueue,
-    browserFunAsrConcurrency(record),
-    async chunk => {
-      await processBrowserFunAsrChunk(record, chunk, {
-        labelSpeakers: browserFunAsrShouldLabelSpeakers(record)
-      });
-    }
-  );
-  return record.browserFunAsrPipelinePromise;
-}
-
 async function waitBrowserFunAsrChunkPipeline(record) {
   if (!record.browserFunAsrPipelinePromise) {
     return;
@@ -2700,25 +2542,6 @@ async function waitBrowserFunAsrChunkPipeline(record) {
 function closeBrowserFunAsrQueue(record) {
   ensureBrowserFunAsrPipelineState(record);
   closeAsyncQueue(record.browserFunAsrQueue);
-}
-
-function startBrowserChunkPipeline(record) {
-  ensureBrowserChunkPipelineState(record);
-  if (record.browserPipelinePromise) {
-    return record.browserPipelinePromise;
-  }
-  const asrWorkers = Math.max(1, Number(record.modelConfig.asrWorkers || 1) || 1);
-  const translationWorkers = Math.max(1, Number(record.modelConfig.workers || 1) || 1);
-  const asrPromise = runQueueWorkers(record.browserAsrQueue, asrWorkers, async chunk => {
-    await processBrowserAsrChunk(record, chunk);
-  }).finally(() => {
-    closeAsyncQueue(record.browserTranslationQueue);
-  });
-  const translationPromise = runQueueWorkers(record.browserTranslationQueue, translationWorkers, async payload => {
-    await processBrowserTranslationChunk(record, payload.chunk, payload.sourceSegments);
-  });
-  record.browserPipelinePromise = Promise.all([asrPromise, translationPromise]);
-  return record.browserPipelinePromise;
 }
 
 async function waitBrowserChunkPipeline(record) {
@@ -2959,34 +2782,6 @@ function cancelBrowserRecordQueues(record) {
   cancelAsyncQueue(record?.browserAsrQueue);
   cancelAsyncQueue(record?.browserTranslationQueue);
   cancelAsyncQueue(record?.browserFunAsrQueue);
-}
-
-async function runQueueWorkers(queue, concurrency, worker) {
-  const count = Math.max(1, Number(concurrency) || 1);
-  await Promise.all(Array.from({ length: count }, async () => {
-    while (true) {
-      const item = await takeAsyncQueue(queue);
-      if (!item) {
-        return;
-      }
-      await worker(item);
-    }
-  }));
-}
-
-function takeAsyncQueue(queue) {
-  if (!queue) {
-    return Promise.resolve(null);
-  }
-  if (queue.items.length) {
-    return Promise.resolve(queue.items.shift());
-  }
-  if (queue.closed) {
-    return Promise.resolve(null);
-  }
-  return new Promise(resolve => {
-    queue.waiters.push(resolve);
-  });
 }
 
 function normalizeBrowserAudioChunks(audio, chunkSeconds, fallbackDuration = 0) {
@@ -4935,75 +4730,6 @@ async function processOffscreenBrowserJobChunk(message = {}) {
   }
 }
 
-async function processOffscreenBrowserJobTranslation(record, message, fence, index) {
-  const funAsr = record.pipeline === "funasr" || record.job?.pipeline === "funasr";
-  if (funAsr && hasOffscreenBrowserChunkOperation(record.job.id, record.runToken, index, "asr")) {
-    return { accepted: true, duplicate: true, inProgress: true, chunkIndex: index, workType: "translation" };
-  }
-  const status = record.job.translation?.chunkStatuses?.[index] || {};
-  if (["completed", "completed_with_warnings", "failed"].includes(String(status.stage || "")) ||
-      record.translatedSegmentsByChunk.has(index)) {
-    return { accepted: true, duplicate: true, chunkIndex: index, workType: "translation" };
-  }
-  const sourceSegments = record.sourceSegmentsByChunk.get(index);
-  if (!Array.isArray(sourceSegments) || !sourceSegments.length || String(status.stage || "") !== "asr_done") {
-    return { accepted: false, stale: true, reason: "translation-work-unavailable", chunkIndex: index };
-  }
-  if (hasOffscreenBrowserChunkOperation(record.job.id, record.runToken, index, "translation")) {
-    return { accepted: true, duplicate: true, inProgress: true, chunkIndex: index, workType: "translation" };
-  }
-  const operationKey = offscreenBrowserChunkOperationKey(
-    record.job.id,
-    record.runToken,
-    fence.executionEpoch,
-    index,
-    "translation"
-  );
-  const operation = createOffscreenBrowserOperation(record, fence, { chunkIndex: index, workType: "translation" });
-  offscreenBrowserChunkOperations.set(operationKey, operation);
-  const queuedIndex = record.browserTranslationQueue?.items?.findIndex(payload => Number(payload?.chunk?.index) === index) ?? -1;
-  if (queuedIndex >= 0) {
-    record.browserTranslationQueue.items.splice(queuedIndex, 1);
-  }
-  try {
-    record.offscreenExecution = true;
-    record.job.status = "running";
-    record.job.stage = "translation";
-    const group = record.browserTranslationGroups?.get(index);
-    await processBrowserTranslationChunk(record, {
-      index,
-      start: Number(group?.start || 0) || 0,
-      end: Number(group?.end || 0) || 0,
-      duration: Math.max(0, Number(group?.end || 0) - Number(group?.start || 0))
-    }, sourceSegments, {
-      operation,
-      runToken: operation.runToken,
-      signal: operation.controller.signal,
-      onTranslationStartCheckpoint: () => commitOffscreenBrowserRecord(record, operation)
-    });
-    const committed = await commitOffscreenBrowserRecord(record, operation);
-    if (!committed.applied) {
-      return offscreenCommitFailureResponse(committed);
-    }
-    return { accepted: true, chunkIndex: index, workType: "translation" };
-  } catch (error) {
-    if (error?.offscreenCheckpointFailure) {
-      return offscreenCommitFailureResponse(error.commitResult || {
-        applied: false,
-        reason: "checkpoint-failed",
-        retryable: true,
-        error: error.message || String(error)
-      });
-    }
-    throw error;
-  } finally {
-    if (offscreenBrowserChunkOperations.get(operationKey) === operation) {
-      offscreenBrowserChunkOperations.delete(operationKey);
-    }
-    disposeOffscreenBrowserOperation(record, operation);
-  }
-}
-
 function offscreenCommitFailureResponse(committed = {}) {
   return {
     accepted: false,
@@ -6289,17 +6015,6 @@ function pickNonNegativeInteger(value, fallback = 0) {
   return Number.isFinite(fallbackNumber) && fallbackNumber >= 0 ? Math.floor(fallbackNumber) : 0;
 }
 
-async function runPool(items, concurrency, worker) {
-  const queue = [...items];
-  const workers = Array.from({ length: Math.max(1, Math.min(Number(concurrency) || 1, queue.length || 1)) }, async () => {
-    while (queue.length) {
-      const item = queue.shift();
-      await worker(item);
-    }
-  });
-  await Promise.all(workers);
-}
-
 function normalizeApiBaseUrl(value) {
   return String(value || "").replace(/\/+$/, "");
 }
@@ -6956,105 +6671,6 @@ function browserRetrySourceHasCompletedRecognition(record, index, status = {}, f
   return browserTranslationGroupAsrCompleted(record, index);
 }
 
-async function retryBrowserAsrGroup(record, groupIndex) {
-  const runToken = record?.runToken;
-  const index = Number(groupIndex);
-  const chunks = browserAudioChunksForTranslationGroup(record, index);
-  if (!chunks.length) {
-    throw new Error(`第 ${index + 1} 个识别分段没有可复用的音频分段。`);
-  }
-  const current = record.job.translation?.chunkStatuses?.[index] || {};
-  const attempt = (current.attempts || 0) + 1;
-  const sourceSegments = [];
-  const errors = [];
-  let empty = 0;
-  updateChunkStatus(record, index, {
-    stage: "asr",
-    status: "识别",
-    attempts: attempt,
-    sourceCount: 0,
-    translatedCount: 0,
-    error: "",
-    message: `第 ${attempt} 次尝试 · 重新识别字幕分组`
-  });
-  await runPool(chunks, Math.max(record.modelConfig.asrWorkers || 1, 1), async chunk => {
-    updateChunkStatus(record, index, {
-      stage: "asr",
-      status: "识别",
-      attempts: attempt,
-      sourceCount: sourceSegments.length,
-      error: "",
-      message: `第 ${attempt} 次尝试 · 识别 ${browserAsrChunkTimeRangeText(chunk)}`
-    });
-    try {
-      const chunkSegments = await transcribeBrowserAudioChunk(chunk, record.modelConfig.asr, {
-        signal: record.abortController?.signal,
-        jobId: record.job.id,
-        runToken: record.runToken,
-        ...(normalizeBrowserAsrCapabilitiesSnapshot(record.asrCapabilities) || {}),
-        onDiagnostics: diagnostics => recordBrowserAsrChunkDiagnostics(record, chunk, diagnostics)
-      });
-      const recoveryWarning = browserAsrResultWarning(chunkSegments);
-      if (recoveryWarning) {
-        errors.push(recoveryWarning.message || String(recoveryWarning));
-      }
-      if (chunkSegments.length) {
-        sourceSegments.push(...chunkSegments);
-      } else {
-        empty += 1;
-      }
-    } catch (error) {
-      if (isBrowserRunInactive(record, runToken) || isBrowserAbortError(error, record.abortController?.signal)) {
-        return;
-      }
-      errors.push(error.message || String(error));
-    }
-  });
-  if (isBrowserRunInactive(record, runToken)) {
-    return;
-  }
-  const normalizedSource = normalizeBrowserSourceSegmentsForTranslation(sourceSegments, index);
-  record.sourceSegmentsByChunk.set(index, normalizedSource);
-  if (errors.length && !normalizedSource.length) {
-    updateChunkStatus(record, index, {
-      stage: "failed",
-      status: "失败",
-      attempts: attempt,
-      sourceCount: 0,
-      translatedCount: 0,
-      asrFailures: errors.length,
-      asrErrors: errors.slice(0, 5),
-      error: `第 ${index + 1} 个识别分段连续 ${attempt} 次失败：${errors[0]}`
-    });
-    publishBrowserSubtitle(record);
-    return;
-  }
-  if (!normalizedSource.length) {
-    record.translatedSegmentsByChunk.set(index, []);
-    updateChunkStatus(record, index, {
-      stage: "completed",
-      status: "完成",
-      attempts: attempt,
-      sourceCount: 0,
-      translatedCount: 0,
-      asrFailures: 0,
-      asrErrors: [],
-      message: empty ? `无语音 · 跳过 ${empty} 个音频分段` : "无语音"
-    });
-    publishBrowserSubtitle(record);
-    return;
-  }
-  const suffix = errors.length
-    ? `重试识别后翻译，${errors.length} 个音频分段失败，先用可用原文`
-    : "重试识别后翻译";
-  updateChunkStatus(record, index, {
-    asrFailures: errors.length,
-    asrErrors: errors.slice(0, 5),
-    error: errors.length ? `有 ${errors.length} 个识别音频分段失败，先翻译可用原文。` : ""
-  });
-  await translateBrowserChunkFromSource(record, index, normalizedSource, suffix, { replaceExisting: true });
-}
-
 async function retryBrowserTranslationOnly(record, chunkIndexes = [], options = {}) {
   const statuses = record.job.translation?.chunkStatuses || [];
   const requested = new Set(Array.isArray(chunkIndexes) ? chunkIndexes.map(Number) : []);
@@ -7127,23 +6743,6 @@ async function startQueuedBrowserWorkInOffscreen(record, options = {}) {
   };
 }
 
-function resetBrowserTranslationResults(record, indexes = []) {
-  for (const index of indexes) {
-    const sourceSegments = reusableBrowserSourceSegments(record, index);
-    record.translatedSegmentsByChunk?.set(index, []);
-    updateChunkStatus(record, index, {
-      stage: "queued",
-      status: "排队",
-      attempts: 0,
-      sourceCount: sourceSegments.length,
-      translatedCount: 0,
-      translationFailures: 0,
-      error: "",
-      message: "等待重新翻译"
-    });
-  }
-}
-
 function reusableBrowserSourceSegments(record, index) {
   const segments = record?.sourceSegmentsByChunk?.get(Number(index));
   return Array.isArray(segments) ? segments : [];
@@ -7151,102 +6750,6 @@ function reusableBrowserSourceSegments(record, index) {
 
 function cloneBrowserSegments(segments) {
   return Array.isArray(segments) ? segments.map(segment => ({ ...segment })) : [];
-}
-
-async function translateBrowserChunkFromSource(record, index, sourceSegments, message, options = {}) {
-  const runToken = record?.runToken;
-  const statuses = record.job.translation?.chunkStatuses || [];
-  const current = statuses[index] || {};
-  const asrFailures = chunkStatusAsrFailureCount(current);
-  const asrErrors = Array.isArray(current.asrErrors) ? current.asrErrors : [];
-  const attempt = (current.attempts || 0) + 1;
-  const replaceExisting = Boolean(options.replaceExisting);
-  const fallbackSegments = cloneBrowserSegments(options.fallbackSegments);
-  if (replaceExisting) {
-    record.translatedSegmentsByChunk.set(index, []);
-  }
-  updateChunkStatus(record, index, {
-    stage: "translation",
-    status: "翻译",
-    attempts: attempt,
-    sourceCount: sourceSegments.length,
-    targetLanguage: record.modelConfig.targetLanguage,
-    error: "",
-    message: `第 ${attempt} 次尝试 · ${message}`
-  });
-  let translatedSegments;
-  try {
-    translatedSegments = await translateBrowserSegments(
-      sourceSegments,
-      record.modelConfig.translation,
-      record.modelConfig.targetLanguage,
-      record.metadata,
-      {
-        batchWorkers: browserTranslationBatchWorkers(record),
-        splitWorkers: browserTranslationSplitWorkers(record),
-        maxConcurrency: browserTranslationProviderConcurrency(record),
-        signal: record.abortController?.signal,
-        onProgress(progress) {
-          if (isBrowserRunInactive(record, runToken)) {
-            return;
-          }
-          updateChunkStatus(record, index, {
-            stage: "translation",
-            status: "翻译",
-            attempts: attempt,
-            sourceCount: sourceSegments.length,
-            message: `第 ${attempt} 次尝试 · ${message} · 第 ${progress.batchIndex}/${progress.batchTotal} 批`
-          });
-        }
-      }
-    );
-  } catch (error) {
-    if (isBrowserRunInactive(record, runToken) || isBrowserAbortError(error, record.abortController?.signal)) {
-      return;
-    }
-    const previous = fallbackSegments.length
-      ? fallbackSegments
-      : replaceExisting
-        ? []
-        : cloneBrowserSegments(record.translatedSegmentsByChunk.get(index));
-    if (Array.isArray(previous) && previous.length) {
-      translatedSegments = previous;
-      record.translatedSegmentsByChunk.set(index, translatedSegments);
-    } else {
-      translatedSegments = [];
-      record.translatedSegmentsByChunk.set(index, translatedSegments);
-    }
-    updateChunkStatus(record, index, {
-      stage: "failed",
-      status: "失败",
-      sourceCount: sourceSegments.length,
-      translatedCount: translatedSegments.length,
-      error: translatedSegments.length
-        ? `重翻译失败，已保留已有译文：${error.message || String(error)}`
-        : `重翻译失败，未生成译文，已保留原文供重试：${error.message || String(error)}`
-    });
-    publishBrowserSubtitle(record);
-    return;
-  }
-  if (isBrowserRunInactive(record, runToken)) {
-    return;
-  }
-  record.translatedSegmentsByChunk.set(index, translatedSegments);
-  const translationFailures = browserTranslationFailures(translatedSegments);
-  const warningMessage = browserCompletedChunkWarningMessage(translationFailures, asrFailures);
-  updateChunkStatus(record, index, {
-    stage: warningMessage ? "completed_with_warnings" : "completed",
-    status: warningMessage ? "部分完成" : "完成",
-    sourceCount: sourceSegments.length,
-    translatedCount: translatedSegments.length,
-    targetLanguage: record.modelConfig.targetLanguage,
-    translationFailures: translationFailures.length,
-    asrFailures,
-    asrErrors,
-    error: warningMessage,
-    message: `原文 ${sourceSegments.length} · 译文 ${translatedSegments.length}`
-  });
-  publishBrowserSubtitle(record);
 }
 
 function countFailedChunks(job) {

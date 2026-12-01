@@ -273,14 +273,6 @@ export const FuguangBrowserMediaCandidates = (() => {
     };
   }
 
-  function isFileUrl(rawUrl = "") {
-    try {
-      return new URL(String(rawUrl || "")).protocol === "file:";
-    } catch {
-      return false;
-    }
-  }
-
   function normalizeExactFileUrl(rawUrl = "") {
     try {
       const url = new URL(String(rawUrl || "").trim());
