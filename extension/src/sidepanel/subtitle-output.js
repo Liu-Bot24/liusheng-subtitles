@@ -172,16 +172,13 @@
     const lines = ["WEBVTT", ""];
     const include = subtitleCueFilter(cues, displayMode, options);
     for (const cue of cues) {
-      if (!include(cue)) {
+      if (!include(cue) || !Number.isFinite(cue.start) || !Number.isFinite(cue.end)) {
         continue;
       }
-      const textLines = subtitleCueTextLines(cue, displayMode);
-      if (!Number.isFinite(cue.start) || !Number.isFinite(cue.end) || !textLines.length) {
-        continue;
+      const text = subtitleCueOutputText(cue, displayMode);
+      if (text) {
+        lines.push(formatCueTime(cue.start, cue.end), text, "");
       }
-      lines.push(formatCueTime(cue.start, cue.end));
-      lines.push(textLines.join("\n"));
-      lines.push("");
     }
     return lines.join("\n");
   }
@@ -192,9 +189,9 @@
     const blocks = [];
     for (const cue of cues) {
       if (!include(cue) || !Number.isFinite(cue.start) || !Number.isFinite(cue.end)) continue;
-      const lines = subtitleCueTextLines(cue, displayMode);
-      if (lines.length) {
-        blocks.push([blocks.length + 1, `${formatSrtTimestamp(cue.start)} --> ${formatSrtTimestamp(cue.end)}`, ...lines].join("\n"));
+      const text = subtitleCueOutputText(cue, displayMode);
+      if (text) {
+        blocks.push(`${blocks.length + 1}\n${formatSrtTimestamp(cue.start)} --> ${formatSrtTimestamp(cue.end)}\n${text}`);
       }
     }
     if (!blocks.length) {
@@ -244,19 +241,21 @@
   }
 
   function subtitleCueTextLines(cue, mode) {
-    const displayMode = normalizeSubtitleDisplayMode(mode);
+    const text = subtitleCueOutputText(cue, mode);
+    return text ? text.split("\n") : [];
+  }
+
+  function subtitleCueOutputText(cue, displayMode) {
     if (displayMode === "source") {
-      const sourceText = subtitleCueSourceText(cue);
-      return sourceText ? [sourceText] : [];
+      return subtitleCueSourceText(cue);
     }
     const translatedText = cleanSubtitleText(cue?.text);
     if (displayMode === "bilingual") {
       const sourceText = subtitleCueSourceText(cue);
-      return sourceText && sourceText !== translatedText
-        ? [sourceText, translatedText].filter(Boolean)
-        : [translatedText].filter(Boolean);
+      if (!translatedText) return sourceText;
+      if (sourceText && sourceText !== translatedText) return sourceText + "\n" + translatedText;
     }
-    return [translatedText].filter(Boolean);
+    return translatedText;
   }
 
   function subtitleCueSourceText(cue) {
