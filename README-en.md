@@ -14,15 +14,17 @@ Liusheng Subtitles is a Chrome extension for generating and translating subtitle
 
 After opening a video page, Liusheng Subtitles shows available media sources in the side panel. Configure an ASR provider and an LLM translation provider, then generate original subtitles, translated subtitles, or bilingual subtitles and display them on the page.
 
-## 0.1.6 Updates
+## 0.1.7 Updates
 
-- Moves long-running recognition and translation to a persisted offscreen runtime so the same task can continue from local state after an MV3 background worker restart.
-- Stop now aborts active recognition and translation requests and tracks FunASR remote cancellation. Paid-request checkpoints prevent blind resubmission when an acknowledgement is lost.
-- The side panel automatically restores the task for the active tab. The default translation request timeout increases from 90 to 120 seconds.
-- Improves execution stability for HLS, DASH, MSE, and direct media by retaining required headers per origin, serializing Web FFmpeg extraction, and safely restoring page media hooks.
-- Local-file tasks can reuse a permissioned read-only file handle for retries or re-extraction. Temporary jobs, audio, and paid responses now have local automatic-cleanup policies.
-- Ordinary ASR tasks preserve the provider's supported VAD and quality parameters across background recovery, offscreen execution, and ASR reruns, preventing additional silence hallucinations caused by dropped request fields.
-- Translation tasks retain the page title, description, language, and channel so persisted execution keeps the full translation context.
+- Subtitle edits are more reliable: they survive closing and reopening the side panel, a failed transcript read is retried, and old edits no longer overwrite the result of a new translation or recognition run.
+- When saving settings fails, the panel now says which settings were not saved.
+- Stricter hallucination filtering: lines are filtered even when the ASR provider returns no quality data, and confidently repeated hallucinations are no longer let through.
+- Clearer translation errors: account, key, and billing failures are no longer reported as content moderation.
+- The media source list stays intact across background restarts and page reloads, and subtitles from a previous page are no longer loaded after you navigate away.
+- Bilibili segments no longer inherit the whole page's duration.
+- Less page reading: X and Bilibili APIs are queried only on the page where you opened the side panel, and every read of page data is size-capped.
+- Faster playback and VTT/SRT export for long subtitles, especially with tens of thousands of cues.
+- The privacy statement now matches what the extension does, and license and source notices for the bundled FFmpeg build are included.
 
 ## Features
 
