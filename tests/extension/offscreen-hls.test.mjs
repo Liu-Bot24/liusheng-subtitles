@@ -1444,6 +1444,8 @@ audio-stream-inf.m3u8
   let fetchCalls = 0;
   let ffmpegCalls = 0;
   let reloadCalls = 0;
+  let failUntil = 0;
+  let failureText = "";
   context.Response = class {
     constructor(body) {
       this.body = body;
@@ -1472,8 +1474,8 @@ audio-stream-inf.m3u8
   };
   context.requestWebFfmpeg = async () => {
     ffmpegCalls += 1;
-    if (ffmpegCalls === 1) {
-      throw new Error("FFmpeg 提取失败：FFmpeg 执行异常。返回码 未知；异常：memory access out of bounds");
+    if (ffmpegCalls <= failUntil) {
+      throw new Error(failureText);
     }
     return {
       chunks: [{
@@ -1501,7 +1503,7 @@ audio-stream-inf.m3u8
   };
 
   try {
-    const result = await context.extractAudioWithWebFfmpeg({
+    const extract = () => context.extractAudioWithWebFfmpeg({
       sourceUrl: "https://upos-sz-mirror.example.test/video-audio.m4s",
       webFfmpegUrl: "chrome-extension://fuguang-test/web-ffmpeg/index.html",
       cacheNamespace: "bilibili-direct-runtime-retry",
@@ -1510,11 +1512,27 @@ audio-stream-inf.m3u8
       asrChunkSeconds: 900,
       duration: 10
     });
-    assert.equal(fetchCalls, 2, "a transferred direct-media buffer must be downloaded again for the retry");
-    assert.equal(ffmpegCalls, 2, "a fatal WebAssembly runtime error should retry exactly once");
-    assert.equal(reloadCalls, 1, "the poisoned Web FFmpeg iframe must be replaced before retrying");
-    assert.equal(result.sourceType, "direct");
-    assert.equal(result.chunks.length, 1);
+    for (const message of ["FFmpeg 提取失败：FFmpeg 执行异常。返回码 未知；异常：memory access out of bounds",
+      "RuntimeError: WebAssembly trap", "audio stream unavailable", "WebAssembly task cancelled"]) {
+      for (const failures of [0, 1, 2]) {
+        cache.clear();
+        fetchCalls = ffmpegCalls = reloadCalls = 0;
+        failureText = message;
+        failUntil = failures;
+        const retryable = message.includes("out of bounds") || message.includes("trap");
+        const retries = retryable && failures > 0 ? 1 : 0;
+        if (failures > retries) {
+          await assert.rejects(extract());
+        } else {
+          const result = await extract();
+          assert.equal(result.sourceType, "direct");
+          assert.equal(result.chunks.length, 1);
+        }
+        assert.equal(fetchCalls, retries + 1, "each attempt needs a fresh buffer");
+        assert.equal(ffmpegCalls, retries + 1);
+        assert.equal(reloadCalls, retries);
+      }
+    }
   } finally {
     context.fetch = originalFetch;
     context.ensureWebFfmpegFrame = originalEnsureWebFfmpegFrame;

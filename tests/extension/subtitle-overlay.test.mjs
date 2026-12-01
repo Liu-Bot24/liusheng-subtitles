@@ -721,6 +721,18 @@ later cue
   assert.equal(stateResponse.ok, true);
   assert.equal(stateResponse.state.subtitleJobId, "job-quality-stream-refresh");
   assert.equal(stateResponse.state.currentSrc, "https://media.example.test/quality.mp4?token=new");
+  for (const src of ["blob:https://media.example.test/mse-one", "blob:https://media.example.test/mse-two",
+    "https://media.example.test/quality.mp4?token=next"]) {
+    video.currentSrc = video.src = src;
+    for (const [time, text] of [[1, "first cue"], [4, "second cue"]]) {
+      video.currentTime = time;
+      harness.runIntervals();
+      const { state } = await harness.send({ type: "FUGUANG_GET_VIDEO_STATE" });
+      assert.equal(state.subtitleJobId, "job-quality-stream-refresh");
+      assert.equal(state.currentSrc, src);
+      assert.equal(harness.overlayText(), text);
+    }
+  }
 }
 
 {

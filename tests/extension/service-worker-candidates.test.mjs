@@ -5125,6 +5125,18 @@ assert.equal(context.browserTranslationProviderConcurrency({ modelConfig: { work
       30,
       "兼容短窗 ASR 只能缩短上传窗口，不能污染媒体抽取分组"
     );
+    for (const extractSeconds of [300, 900, 1200]) {
+      for (const uploadSeconds of [30, 120, extractSeconds]) {
+        await context.extractCandidateAudioInBrowser({
+          tabId: 9, candidate: { url: "https://cdn.example.test/test.m3u8", kind: "hls", ext: "m3u8" },
+          metadata: { duration: 7200, pageUrl: "https://example.test/watch" },
+          modelConfig: { chunkSeconds: extractSeconds, webFfmpegPerformance: "stable" },
+          browserAsrChunkSeconds: uploadSeconds, job: { id: "window-property" }
+        });
+        assert.equal(offscreenMessage.extractChunkSeconds, extractSeconds);
+        assert.equal(offscreenMessage.asrChunkSeconds, uploadSeconds);
+      }
+    }
 
     offscreenMessage = null;
     await context.extractCandidateAudioInBrowser({

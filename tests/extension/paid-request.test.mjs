@@ -1296,3 +1296,27 @@ test("replaying one semantic request across restarts never sends or alters a com
     }
   }
 });
+
+test("translation format fallback forwards the same caller deadline to every transport attempt", async () => {
+  for (const timeoutMs of [undefined, 2500, 120_000, 240_000]) {
+    for (const rejectJson of [false, true]) {
+      const attempts = [];
+      const model = "fixture-" + (timeoutMs ?? "default") + "-" + rejectJson;
+      const request = () => FuguangBrowserTranslationProvider.requestBrowserTranslationItems([{ start: 0, end: 1, text: "line" }],
+        { providerType: "openai", baseUrl: "https://provider.example", model }, "zh", {}, {
+          timeoutMs, requestTransport: async (_url, init, options) => {
+            attempts.push(options.timeoutMs);
+            if (rejectJson && JSON.parse(init.body).response_format) {
+              return Response.json({ error: { message: "response_format is not supported" } }, { status: 400 });
+            }
+            return Response.json({ choices: [{ message: { content: '{"items":[{"i":0,"text":"译"}]}' } }] });
+          }
+        });
+      await request();
+      assert.deepEqual(attempts, Array(rejectJson ? 2 : 1).fill(timeoutMs ?? 120_000));
+      attempts.length = 0;
+      await request();
+      assert.deepEqual(attempts, [timeoutMs ?? 120_000]);
+    }
+  }
+});
