@@ -1,5 +1,5 @@
 (() => {
-  const PAGE_SNIFFER_REVISION = "20261122-capped-site-reads";
+  const PAGE_SNIFFER_REVISION = "20261201-utf8-prefix";
   // The service worker sets this flag right before re-injecting the sniffer for a page the user opened the
   // extension on. Site API probes (which run with the user's site session) only start after that.
   // A flag may name the address it was issued for; it then only counts while the page is still there.
@@ -816,10 +816,9 @@
     const reader = response?.body?.getReader?.();
     if (!reader) {
       const text = await response.text();
-      if (!textExceedsUtf8Bytes(text, limit)) {
-        return result(text);
-      }
-      return truncate ? result(text.slice(0, Math.floor(limit / 3)), true) : "";
+      if (!truncate) return textExceedsUtf8Bytes(text, limit) ? "" : text;
+      const end = utf8PrefixLength(text, limit);
+      return result(text.slice(0, end), end < text.length);
     }
     const decoder = new TextDecoder();
     let received = 0;
@@ -859,14 +858,16 @@
 
   // The cap is in UTF-8 bytes, as on the network; a string of N characters takes N to 3N bytes.
   function textExceedsUtf8Bytes(text, limit) {
-    if (text.length > limit) {
-      return true;
-    }
+    return text.length > limit || utf8PrefixLength(text, limit) < text.length;
+  }
+
+  function utf8PrefixLength(text, limit) {
     if (text.length * 3 <= limit) {
-      return false;
+      return text.length;
     }
     let bytes = 0;
     for (let index = 0; index < text.length; index += 1) {
+      const start = index;
       const code = text.charCodeAt(index);
       if (code < 0x80) {
         bytes += 1;
@@ -881,10 +882,10 @@
         bytes += 3;
       }
       if (bytes > limit) {
-        return true;
+        return start;
       }
     }
-    return false;
+    return text.length;
   }
 
   function shouldInspectTextResponse(url, contentType, contentLength = "") {

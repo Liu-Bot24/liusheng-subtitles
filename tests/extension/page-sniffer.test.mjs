@@ -91,7 +91,7 @@ const source = fs.readFileSync(new URL("../../extension/src/content/page-sniffer
     pageFetch,
     "re-activating the sniffer must not remove a page-installed fetch wrapper"
   );
-  assert.equal(harness.context.window.__fuguangPageSnifferRevision, "20261122-capped-site-reads");
+  assert.equal(harness.context.window.__fuguangPageSnifferRevision, "20261201-utf8-prefix");
   assert.doesNotThrow(() => vm.runInContext(`
     JSON.parse('{"value":1}', (_key, value) =>
       value && value.value === 1
@@ -990,4 +990,89 @@ function createStreamedResponse(url, chunks, headers, onCancel) {
   await flushPromises();
   assert.ok(crossing.authorizations.length > 0, "the query is still sent");
   assert.equal(crossing.authorizations.includes("Bearer AAA"), false, "a token cut at the cap is not used");
+}
+
+// Probe the private helpers in the existing page VM. No probe names are exposed in the shipped script.
+{
+  const harness = createHarness({ locationHref: "https://example.test/watch/a" });
+  harness.context.JSON = vm.runInNewContext("JSON");
+  const helpers = "textExceedsUtf8Bytes, readResponseTextWithinLimit, extractXTwitterBearerToken, " +
+    "extractXTwitterOperationConfig, siteApiProbeGuard";
+  const instrumented = source.replace(/\}\)\(\);\s*$/, "globalThis.probe = {" + helpers + "}; })();");
+  vm.runInContext(instrumented, harness.context);
+  const probe = harness.context.probe;
+  const alphabet = ["a", "é", "中", "\ud83d", "\ude00"];
+  for (let length = 0; length <= 3; length++) {
+    for (let file = 0; file < alphabet.length ** length; file++) {
+      const text = Array.from({ length }, (_, i) => alphabet[Math.floor(file / alphabet.length ** i) % alphabet.length]).join("");
+      const bytes = Buffer.byteLength(text);
+      for (let limit = 0; limit <= bytes + 1; limit++) {
+        assert.equal(probe.textExceedsUtf8Bytes(text, limit), bytes > limit, JSON.stringify({ file, length, limit }));
+      }
+    }
+  }
+
+  const bytes = new TextEncoder().encode("a中🎬éz");
+  // Some responses expose only text(). Keep the longest whole UTF-8 prefix in that case as well.
+  for (const text of ["abcdef", "中a🎬é", "🎬中ab", "aé中🎬"]) {
+    for (let limit = 0; limit <= Buffer.byteLength(text) + 1; limit++) {
+      let prefix = "";
+      for (const character of text) {
+        if (Buffer.byteLength(prefix + character) > limit) break;
+        prefix += character;
+      }
+      const result = await probe.readResponseTextWithinLimit({ text: async () => text }, limit, { truncate: true });
+      assert.equal(result.text, prefix, JSON.stringify({ text, limit }));
+      assert.equal(result.truncated, prefix !== text);
+    }
+  }
+  for (let split = 0; split <= bytes.length; split++) {
+    for (let limit = 1; limit <= bytes.length + 1; limit++) {
+      for (const truncate of [false, true]) {
+        let cancelled = false;
+        const chunks = [bytes.subarray(0, split), bytes.subarray(split)];
+        const reader = { async read() { return chunks.length ? { value: chunks.shift() } : { done: true }; },
+          async cancel() { cancelled = true; } };
+        const result = await probe.readResponseTextWithinLimit({ body: { getReader: () => reader } }, limit, { truncate });
+        const cut = truncate && bytes.length >= limit;
+        const expected = !truncate && bytes.length > limit ? "" :
+          new TextDecoder().decode(bytes.subarray(0, limit), { stream: cut });
+        assert.equal(truncate ? result.text : result, expected);
+        if (truncate) assert.equal(result.truncated, cut);
+        assert.equal(cancelled, truncate ? bytes.length >= limit : bytes.length > limit);
+      }
+    }
+  }
+
+  const field = "Bearer synthetic.example-42";
+  for (let cut = 0; cut <= field.length + 1; cut++) {
+    assert.equal(probe.extractXTwitterBearerToken((field + ";").slice(0, cut), { terminated: true }),
+      cut > field.length ? "synthetic.example-42" : "");
+  }
+  const marker = 'operationName:"Example"';
+  const prefix = 'queryId:"fixture",';
+  const script = prefix + marker + ',featureSwitches:["x"],fieldToggles:["y"]' + " ".repeat(4000);
+  for (const end of [0, marker.length, 3999, 4000, 4001]) {
+    const config = probe.extractXTwitterOperationConfig(script.slice(0, prefix.length + end), "Example", { complete: true });
+    assert.equal(config.queryId || "", end >= 4000 ? "fixture" : "");
+  }
+
+  const { window, location } = harness.context;
+  const routes = ["https://example.test/watch/a", "https://example.test/watch/b"];
+  // An address-bound request can resume only in its activation and at its recorded address.
+  for (const first of routes) {
+    for (const next of routes) {
+      for (const requested of routes) {
+        location.href = first;
+        window.__fuguangPageSnifferRescan({ activate: true });
+        const current = probe.siteApiProbeGuard();
+        location.href = next;
+        window.__fuguangPageSnifferActivationPending = { href: requested };
+        vm.runInContext(source, harness.context);
+        assert.equal(current(), first === next && next !== requested);
+        assert.equal("__fuguangPageSnifferActivationPending" in window, false);
+      }
+    }
+  }
+  window.__fuguangPageSnifferCleanup();
 }
