@@ -484,3 +484,19 @@ for (const [label, responseFactory] of [
     context.fetch = originalFetch;
   }
 }
+
+// Provider times are milliseconds relative to the chunk. Offsetting the chunk must translate every timestamp equally.
+for (const offset of [0, 10, 7200]) {
+  for (const millis of [0, 1, 999, 1000, 1525]) {
+    const result = { transcripts: [{ sentences: [{ begin_time: millis, end_time: millis + 250, text: "一句话", speaker_id: 0 }] }] };
+    for (const chunksTotal of [0, 1, 2, 3, 4]) {
+      const params = context.buildDashScopeFunAsrParameters({ language: "ja" }, { chunksTotal, duration: offset + 5 });
+      assert.equal(Boolean(params.diarization_enabled), chunksTotal > 0 && chunksTotal <= 3);
+      const [seg] = context.normalizeDashScopeFunAsrResult(result, { start: offset, end: offset + 5 },
+        { labelSpeakers: Boolean(params.diarization_enabled) });
+      assert.ok(Math.abs(seg.start - (offset + millis / 1000)) < 1e-9);
+      assert.ok(Math.abs(seg.end - (offset + (millis + 250) / 1000)) < 1e-9);
+      assert.equal(seg.text, "一句话");
+    }
+  }
+}

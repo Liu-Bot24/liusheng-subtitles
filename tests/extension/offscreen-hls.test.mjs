@@ -4359,3 +4359,20 @@ for (const root of ["file:///D:/media/", "file:///Volumes/媒体/", "https://cdn
     }
   }
 }
+
+// A server returning the whole object and one honouring Range must yield identical fragment bytes.
+{
+  const full = Uint8Array.from({ length: 16 }, (_, i) => i).buffer;
+  for (let offset = 0; offset < 16; offset++) {
+    for (let length = 1; offset + length <= 16; length++) {
+      const expected = full.slice(offset, offset + length);
+      const range = { offset, length };
+      const partial = { status: 206, headers: new Headers({ "content-range":
+        "bytes " + offset + "-" + (offset + length - 1) + "/16" }) };
+      assert.deepEqual(new Uint8Array(context.applyFetchedByteRange({ status: 200 }, full, range)), new Uint8Array(expected));
+      assert.deepEqual(new Uint8Array(context.applyFetchedByteRange(partial, expected, range)), new Uint8Array(expected));
+      assert.throws(() => context.applyFetchedByteRange(partial, expected.slice(1), range));
+      assert.throws(() => context.applyFetchedByteRange(partial, expected, { offset: offset + 1, length }));
+    }
+  }
+}

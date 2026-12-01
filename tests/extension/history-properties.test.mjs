@@ -3,6 +3,7 @@ import test from "node:test";
 import { FuguangBrowserAsrPostprocess as asr } from "../../extension/src/background/browser-asr-postprocess.js";
 import { FuguangBrowserMediaCandidates as media } from "../../extension/src/background/browser-media-candidates.js";
 import { FuguangBrowserTranslationProvider as translation } from "../../extension/src/background/browser-translation-provider.js";
+import { FuguangBrowserTranslationPipeline as pipeline } from "../../extension/src/background/browser-translation-pipeline.js";
 import { FuguangJobStore } from "../../extension/src/background/job-store.js";
 import { FuguangJobContract } from "../../extension/src/shared/job-contract.js";
 import { FuguangHlsUrlHelpers as hls } from "../../extension/src/shared/hls-url-helpers.js";
@@ -140,5 +141,38 @@ test("persisted ASR capability snapshots retain field ordering, deduplicate fiel
     assert.deepEqual(job.asrCapabilities, {
       supportedRequestFields: [...new Set(supplied.map(s => s.trim()).filter(Boolean))], speechTimestampsEndpoint: endpoint
     });
+  }
+});
+
+test("out-of-order provider items stay aligned to the original times and segment identities", async () => {
+  const segments = Array.from({ length: 3 }, (_, i) => ({
+    start: 0.125 + i * 2, end: 1.25 + i * 2, chunkIndex: 3, segmentIndex: 8 + i, text: "source " + i
+  }));
+  for (const order of [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]) {
+    const items = order.map(i => ({ i, text: "译文" + i }));
+    let calls = 0;
+    const out = await pipeline.translateBrowserSegments(segments, { providerType: "openai", baseUrl: "https://example.test", model: "mock" },
+      "zh", {}, { requestTransport: async () => {
+        calls++;
+        return Response.json({ choices: [{ message: { content: JSON.stringify({ items }) } }] });
+      } });
+    assert.deepEqual(out, segments.map((s, i) => ({ ...s, text: "译文" + i })));
+    assert.equal(calls, 1);
+  }
+});
+
+test("a permanent account error produces one transport call for any single batch in the tested range", async () => {
+  for (const size of [1, 7, 30, 60]) {
+    for (const status of [401, 402, 403, 404]) {
+      let calls = 0;
+      const segments = Array.from({ length: size }, (_, i) => ({ start: i, end: i + 1, text: "line " + i }));
+      const work = pipeline.translateBrowserSegments(segments, { providerType: "openai", baseUrl: "https://example.test", model: "mock" },
+        "zh", {}, { requestTransport: async () => {
+          calls++;
+          return Response.json({ error: { code: "content_filter", message: "Your account has been blocked for a policy violation" } }, { status });
+        } });
+      await assert.rejects(work);
+      assert.equal(calls, 1, JSON.stringify({ size, status }));
+    }
   }
 });
