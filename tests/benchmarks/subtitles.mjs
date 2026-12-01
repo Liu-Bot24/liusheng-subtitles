@@ -2,6 +2,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import vm from "node:vm";
 import { createHarness } from "../helpers/subtitle-overlay.mjs";
 
 const revision = process.argv[2] || "working";
@@ -50,4 +52,22 @@ const playbackMs = median(() => {
   for (let i = 0; i < events; i++) updateVideo((i * 7919) % count);
 });
 assert.ok(harness.overlayText().endsWith(String(((events - 1) * 7919) % count)));
-console.log(JSON.stringify({ revision, count, events, playbackMs, overlayHeapBytes }));
+const panel = {};
+vm.runInNewContext(source("extension/src/sidepanel/subtitle-output.js"), panel);
+const exportsMs = {};
+const hashes = {};
+for (const scenario of ["lastTranslated", "allTranslated"]) {
+  const cues = Array.from({ length: count }, (_, i) => ({
+    start: i, end: i + 1, text: "Subtitle " + i, sourceText: "Original " + i,
+    sourceOnly: scenario === "lastTranslated" && i < count - 1
+  }));
+  for (const method of ["cuesToVtt", "cuesToSrt"]) {
+    let result;
+    const name = scenario + "." + method;
+    exportsMs[name] = median(() => { result = panel[method](cues, "translated"); });
+    assert.ok(result.includes("Subtitle 9999"));
+    assert.equal(result.includes("Subtitle 0\n"), scenario === "allTranslated");
+    hashes[name] = createHash("sha256").update(result).digest("hex").slice(0, 16);
+  }
+}
+console.log(JSON.stringify({ revision, count, events, playbackMs, overlayHeapBytes, exportsMs, hashes }));

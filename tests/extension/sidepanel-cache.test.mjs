@@ -7040,3 +7040,33 @@ assert.deepEqual(JSON.parse(JSON.stringify(editedSubtitlesSurviveReopenState)), 
   afterImportReopen: "任务原译文",
   afterRetranslation: "重新翻译后的译文"
 }, "edits saved for a task must come back when the panel reopens, until the task's own subtitles change");
+
+// Progress can land in a hidden translation, a gap, or a nested interval. Model it in file order.
+{
+  const progress = vm.runInContext(`(cues, mode, time) => {
+    subtitleCues = cues;
+    subtitleDisplayMode = mode;
+    currentJob = null;
+    return findCueIndexForProgress(time);
+  }`, context);
+  const intervals = [[0, 3], [1, 2], [3, 4], [2, 2], [5, 6]];
+  for (let file = 0; file < intervals.length ** 3; file++) {
+    const cues = Array.from({ length: 3 }, (_, i) => {
+      const [start, end] = intervals[Math.floor(file / intervals.length ** i) % intervals.length];
+      return { start, end, text: "line" + i, sourceOnly: i === 1, sourceText: i === 2 ? "" : "original" };
+    });
+    for (const [mode, visible] of [["source", [0, 1]], ["translated", [0, 2]], ["bilingual", [0, 1, 2]]]) {
+      for (const t of [-1, 0, 0.9995, 1, 2, 3, 4, 5, 6, 6.0005, 7]) {
+        const active = cues.map((cue, i) => ({ ...cue, i })).filter(cue => cue.end > cue.start &&
+          t + 0.001 >= cue.start && (t < cue.end || (cue.i === 2 && t <= cue.end + 0.001)));
+        const exact = active.sort((a, b) => a.start - b.start || a.i - b.i).at(-1)?.i;
+        const valid = visible.filter(i => cues[i].end > cues[i].start);
+        const next = valid.find(i => t < cues[i].end);
+        const prior = next === undefined ? valid.at(-1) : valid[valid.indexOf(next) - 1];
+        const fallback = next !== undefined && t >= cues[next].start ? next : prior ?? visible[0];
+        assert.equal(progress(cues, mode, t), visible.includes(exact) ? exact : fallback,
+          JSON.stringify({ file, mode, t }));
+      }
+    }
+  }
+}

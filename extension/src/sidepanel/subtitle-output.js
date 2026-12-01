@@ -83,7 +83,7 @@
 
   function transcriptHasDisplayableCues(transcript, mode = subtitleOutputRuntimeState().mode, options = {}) {
     const cues = cuesFromTranscript(transcript);
-    return cues.some(cue => shouldIncludeCueInSubtitleOutput(cue, mode, cues, {
+    return cues.some(subtitleCueFilter(cues, mode, {
       allowRunningSourcePreview: false,
       ...options
     }));
@@ -170,8 +170,9 @@
   function cuesToVtt(cues, mode = subtitleOutputRuntimeState().mode, options = {}) {
     const displayMode = normalizeSubtitleDisplayMode(mode);
     const lines = ["WEBVTT", ""];
+    const include = subtitleCueFilter(cues, displayMode, options);
     for (const cue of cues) {
-      if (!shouldIncludeCueInSubtitleOutput(cue, displayMode, cues, options)) {
+      if (!include(cue)) {
         continue;
       }
       const textLines = subtitleCueTextLines(cue, displayMode);
@@ -187,25 +188,21 @@
 
   function cuesToSrt(cues, mode = subtitleOutputRuntimeState().mode, options = {}) {
     const displayMode = normalizeSubtitleDisplayMode(mode);
-    const body = cues
-      .filter(cue => shouldIncludeCueInSubtitleOutput(cue, displayMode, cues, options))
-      .filter(cue => Number.isFinite(cue.start) && Number.isFinite(cue.end) && subtitleCueTextLines(cue, displayMode).length)
-      .map((cue, index) => {
-        const textLines = subtitleCueTextLines(cue, displayMode);
-        return [
-          String(index + 1),
-          `${formatSrtTimestamp(cue.start)} --> ${formatSrtTimestamp(cue.end)}`,
-          textLines.join("\n")
-        ].join("\n");
-      })
-      .join("\n\n");
-    if (!body) {
+    const include = subtitleCueFilter(cues, displayMode, options);
+    const blocks = [];
+    for (const cue of cues) {
+      if (!include(cue) || !Number.isFinite(cue.start) || !Number.isFinite(cue.end)) continue;
+      const lines = subtitleCueTextLines(cue, displayMode);
+      if (lines.length) {
+        blocks.push([blocks.length + 1, `${formatSrtTimestamp(cue.start)} --> ${formatSrtTimestamp(cue.end)}`, ...lines].join("\n"));
+      }
+    }
+    if (!blocks.length) {
       return "";
     }
-    return [formatSrtNoteBlock(options.srtMetadata), body]
-      .filter(Boolean)
-      .join("\n\n")
-      .concat("\n");
+    const note = formatSrtNoteBlock(options.srtMetadata);
+    if (note) blocks.unshift(note);
+    return blocks.join("\n\n") + "\n";
   }
 
   function formatSrtNoteBlock(metadata = null) {
@@ -225,43 +222,36 @@
     return String(value || "").replace(/\s+/g, " ").trim();
   }
 
-  function shouldIncludeCueInSubtitleOutput(cue, mode, cues, options = {}) {
-    if (!cue) {
-      return false;
-    }
+  function subtitleCueFilter(cues, mode, options = {}) {
     const displayMode = normalizeSubtitleDisplayMode(mode);
     if (displayMode === "source") {
-      return Boolean(subtitleCueSourceText(cue));
+      return cue => Boolean(cue && subtitleCueSourceText(cue));
     }
-    if (
-      displayMode === "bilingual" &&
-      cue.sourceOnly &&
-      subtitleOutputRuntimeState().isRunning &&
-      options.allowRunningSourcePreview === false
-    ) {
-      return false;
+    const running = subtitleOutputRuntimeState().isRunning;
+    if (displayMode === "bilingual") {
+      const hideSourceOnly = running && options.allowRunningSourcePreview === false;
+      return cue => Boolean(cue && !(hideSourceOnly && cue.sourceOnly));
     }
-    if (displayMode !== "translated" || !cue.sourceOnly) {
-      return true;
-    }
-    const hasRealTranslatedCue = Array.isArray(cues) && cues.some(item => item && !item.sourceOnly && cleanSubtitleText(item.text));
-    if (hasRealTranslatedCue) {
-      return false;
-    }
-    if (subtitleOutputRuntimeState().isRunning) {
-      return options.allowRunningSourcePreview !== false;
-    }
-    return options.allowCompletedSourceFallback !== false;
+    const allowFallback = running ? options.allowRunningSourcePreview !== false : options.allowCompletedSourceFallback !== false;
+    // This predicate lives for one synchronous traversal, including after an in-place subtitle edit.
+    let hasTranslation;
+    return cue => {
+      if (!cue || !cue.sourceOnly) return Boolean(cue);
+      if (!allowFallback) return false;
+      hasTranslation ??= Array.isArray(cues) && cues.some(item => item && !item.sourceOnly && cleanSubtitleText(item.text));
+      return !hasTranslation;
+    };
   }
 
   function subtitleCueTextLines(cue, mode) {
     const displayMode = normalizeSubtitleDisplayMode(mode);
-    const sourceText = subtitleCueSourceText(cue);
-    const translatedText = cleanSubtitleText(cue?.text);
     if (displayMode === "source") {
+      const sourceText = subtitleCueSourceText(cue);
       return sourceText ? [sourceText] : [];
     }
+    const translatedText = cleanSubtitleText(cue?.text);
     if (displayMode === "bilingual") {
+      const sourceText = subtitleCueSourceText(cue);
       return sourceText && sourceText !== translatedText
         ? [sourceText, translatedText].filter(Boolean)
         : [translatedText].filter(Boolean);
@@ -329,7 +319,7 @@
     cuesToVtt,
     cuesToSrt,
     formatSrtNoteBlock,
-    shouldIncludeCueInSubtitleOutput,
+    subtitleCueFilter,
     subtitleCueTextLines,
     subtitleCueSourceText,
     firstFiniteNumber,

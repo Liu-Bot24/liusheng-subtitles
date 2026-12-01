@@ -3045,9 +3045,12 @@ async function syncSubtitleHighlight() {
 }
 
 function visibleSubtitleCueItems() {
-  return subtitleCues
-    .map((cue, index) => ({ cue, index }))
-    .filter(item => shouldIncludeCueInSubtitleOutput(item.cue, subtitleDisplayMode, subtitleCues));
+  const include = subtitleCueFilter(subtitleCues, subtitleDisplayMode);
+  const items = [];
+  subtitleCues.forEach((cue, index) => {
+    if (include(cue)) items.push({ cue, index });
+  });
+  return items;
 }
 
 function findCueIndexAt(time) {
@@ -3059,8 +3062,8 @@ function findCueIndexAt(time) {
   let bestIndex = -1;
   let bestStart = Number.NEGATIVE_INFINITY;
   subtitleCues.forEach((cue, index) => {
-    const start = Number(cue.start);
-    const end = Number(cue.end);
+    const start = Number(cue?.start);
+    const end = Number(cue?.end);
     if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
       return;
     }
@@ -3083,16 +3086,16 @@ function findCueIndexForProgress(time) {
   if (!Number.isFinite(current)) {
     return -1;
   }
-  const visibleCues = visibleSubtitleCueItems();
-  if (!visibleCues.length) {
-    return -1;
-  }
+  const include = subtitleCueFilter(subtitleCues, subtitleDisplayMode);
   const exactIndex = findCueIndexAt(current);
-  if (visibleCues.some(item => item.index === exactIndex)) {
+  if (exactIndex >= 0 && include(subtitleCues[exactIndex])) {
     return exactIndex;
   }
-  let previousIndex = visibleCues[0].index;
-  for (const { cue, index } of visibleCues) {
+  let previousIndex = -1;
+  for (let index = 0; index < subtitleCues.length; index++) {
+    const cue = subtitleCues[index];
+    if (!include(cue)) continue;
+    if (previousIndex < 0) previousIndex = index;
     const start = Number(cue.start);
     const end = Number(cue.end);
     if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
@@ -3102,7 +3105,7 @@ function findCueIndexForProgress(time) {
       return previousIndex;
     }
     previousIndex = index;
-    if (current < end || index === visibleCues[visibleCues.length - 1].index) {
+    if (current < end) {
       return index;
     }
   }
@@ -3734,7 +3737,7 @@ function updateTaskPanelFocus(job) {
 }
 
 function hasDisplayableSubtitles() {
-  return subtitleCues.some(cue => shouldIncludeCueInSubtitleOutput(cue, subtitleDisplayMode, subtitleCues));
+  return subtitleCues.some(subtitleCueFilter(subtitleCues, subtitleDisplayMode));
 }
 
 function hasRealTranslatedSubtitles() {
