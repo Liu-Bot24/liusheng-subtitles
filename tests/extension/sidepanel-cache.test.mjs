@@ -7070,3 +7070,42 @@ assert.deepEqual(JSON.parse(JSON.stringify(editedSubtitlesSurviveReopenState)), 
     }
   }
 }
+
+// Distinct equal-length transcripts can share the legacy polynomial fingerprint ("Aa" and "BB").
+{
+  const { webcrypto } = await import("node:crypto");
+  const oldCrypto = context.crypto;
+  context.crypto = webcrypto;
+  try {
+    const probe = vm.runInContext(`async (prefix) => {
+      const originalLoad = loadSubtitleCues;
+      const originalGet = getSubtitleCacheEntryForCurrentPage;
+      let entry = null;
+      let text = prefix + "Aa";
+      const transcript = () => ({ source: [], translated: [{ start: 0, end: 1, text }] });
+      loadSubtitleCues = async () => ({ source: "transcript", transcript: transcript() });
+      getSubtitleCacheEntryForCurrentPage = async () => ({ entry });
+      try {
+        const first = await loadSubtitleCuesWithUserEdits("job", true);
+        const legacy = textContentSignature(JSON.stringify(transcript()));
+        entry = { userEdits: { jobId: "job", baseSignature: first.baseSignature }, transcript: transcript() };
+        const same = await loadSubtitleCuesWithUserEdits("job", true);
+        text = prefix + "BB";
+        const alias = textContentSignature(JSON.stringify(transcript()));
+        const changed = await loadSubtitleCuesWithUserEdits("job", true);
+        text = prefix + "Aa";
+        entry.userEdits.baseSignature = legacy;
+        const oldRecord = await loadSubtitleCuesWithUserEdits("job", true);
+        return [legacy === alias, !!same.editedEntry, !!changed.editedEntry, !!oldRecord.editedEntry];
+      } finally {
+        loadSubtitleCues = originalLoad;
+        getSubtitleCacheEntryForCurrentPage = originalGet;
+      }
+    }`, context);
+    for (const prefix of ["", "字幕 ", "🎬", "\u0001"]) {
+      assert.deepEqual(Array.from(await probe(prefix)), [true, true, false, true], prefix);
+    }
+  } finally {
+    context.crypto = oldCrypto;
+  }
+}

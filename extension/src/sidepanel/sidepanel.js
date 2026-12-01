@@ -2565,7 +2565,7 @@ async function renderSubtitles(jobId, job = null) {
   if (result.source === "transcript") {
     jobTranscriptBase = {
       jobId: String(jobId || ""),
-      signature: result.baseSignature || jobTranscriptSignature(result.transcript),
+      signature: result.baseSignature || "",
       transcript: null
     };
     if (result.savedEditsChecked) {
@@ -2602,34 +2602,31 @@ async function renderSubtitles(jobId, job = null) {
 
 // The task transcript is the source the user's edits were made on. Edits stay authoritative while that
 // source is unchanged; a re-translation or re-ASR produces a new source and replaces them.
-function jobTranscriptSignature(transcript) {
-  if (!transcript || typeof transcript !== "object") {
-    return "";
-  }
-  return textContentSignature(JSON.stringify({ source: transcript.source || [], translated: transcript.translated || [] }));
-}
-
 // Saved edits are looked up only when this panel shows the job for the first time; within one panel
 // session the in-memory override already keeps them.
 async function loadSubtitleCuesWithUserEdits(jobId, checkSavedEdits) {
   const result = await loadSubtitleCues(jobId);
-  if (result?.source !== "transcript" || !checkSavedEdits) {
+  if (result?.source !== "transcript" || !result.transcript) {
     return result;
   }
-  const baseSignature = jobTranscriptSignature(result.transcript);
-  const editedEntry = await userEditedCacheEntryForJob(jobId, baseSignature);
-  return { ...result, baseSignature, editedEntry, savedEditsChecked: true };
+  const { source, translated } = result.transcript;
+  const content = JSON.stringify({ source: source || [], translated: translated || [] });
+  const baseSignature = await sha256Text(content).then(hash => "sha256:" + hash, () => textContentSignature(content));
+  const editedEntry = checkSavedEdits ? await userEditedCacheEntryForJob(jobId, baseSignature, content) : null;
+  return { ...result, baseSignature, editedEntry, savedEditsChecked: checkSavedEdits };
 }
 
-async function userEditedCacheEntryForJob(jobId, baseSignature) {
+async function userEditedCacheEntryForJob(jobId, baseSignature, content) {
   if (!jobId || !baseSignature) {
     return null;
   }
   const { entry } = await getSubtitleCacheEntryForCurrentPage().catch(() => ({ entry: null }));
   const edits = entry?.userEdits;
-  return edits && edits.jobId === String(jobId) && edits.baseSignature === baseSignature && entry.transcript
-    ? entry
-    : null;
+  if (!entry?.transcript || edits?.jobId !== String(jobId)) return null;
+  // Older edits carry only a length and 32-bit hash. Keep those edits readable on upgrade.
+  const matches = edits.baseSignature === baseSignature ||
+    (/^\d+:\d+$/.test(edits.baseSignature) && edits.baseSignature === textContentSignature(content));
+  return matches ? entry : null;
 }
 
 function applyUserEditedCacheEntry(jobId, entry) {
